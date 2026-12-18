@@ -12742,7 +12742,7 @@ WantedBy=multi-user.target`;
             const id = genId('olt');
             await db.run(
                 `INSERT INTO network_equipment (id, router_id, name, type, brand, model, ip_address, snmp_community, snmp_port, total_pon_ports, status, notes, location, gps) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-                [id, router_id || null, name, type || 'olt', brand || null, model || null, ip_address || null, snmp_community || 'public', snmp_port || 161, total_pon_ports || 0, status || 'active', notes || null, location || null, gps || null]
+                [id, router_id || null, name, type || 'olt', brand || null, model || null, ip_address || null, String(snmp_community || 'public').trim() || 'public', Number(snmp_port) || 161, total_pon_ports || 0, status || 'active', notes || null, location || null, gps || null]
             );
             const row = await db.get('SELECT * FROM network_equipment WHERE id = ?', [id]);
             res.json(row);
@@ -12755,7 +12755,7 @@ WantedBy=multi-user.target`;
         try {
             await db.run(
                 `UPDATE network_equipment SET router_id=?, name=?, type=?, brand=?, model=?, ip_address=?, snmp_community=?, snmp_port=?, total_pon_ports=?, status=?, notes=?, location=?, gps=?, updated_at=datetime('now') WHERE id=?`,
-                [router_id || null, name, type || 'olt', brand || null, model || null, ip_address || null, snmp_community || 'public', snmp_port || 161, total_pon_ports || 0, status || 'active', notes || null, location || null, gps || null, req.params.id]
+                [router_id || null, name, type || 'olt', brand || null, model || null, ip_address || null, String(snmp_community || 'public').trim() || 'public', Number(snmp_port) || 161, total_pon_ports || 0, status || 'active', notes || null, location || null, gps || null, req.params.id]
             );
             const row = await db.get('SELECT * FROM network_equipment WHERE id = ?', [req.params.id]);
             res.json(row);
@@ -13088,26 +13088,32 @@ WantedBy=multi-user.target`;
             if (!eq) return res.status(404).json({ success: false, message: 'Equipment not found' });
             if (!eq.ip_address) return res.status(400).json({ success: false, message: 'No IP address configured for this equipment' });
 
-            const metrics = await snmpService.pollSystemMetrics(eq);
-            if (!metrics || Object.keys(metrics).length === 0) {
+            const connection = await snmpService.testConnection(eq);
+            if (!connection.success) {
                 return res.json({
                     success: false,
-                    message: `SNMP timeout or no response from ${eq.ip_address}:${eq.snmp_port || 161}. Check community string and firewall rules.`,
+                    message: `SNMPv2c connection failed for ${eq.ip_address}:${eq.snmp_port || 161}: ${connection.message}. Check the community string and UDP port 161 access.`,
                     equipment: { name: eq.name, ip: eq.ip_address, brand: eq.brand }
                 });
             }
+            const metrics = await snmpService.pollSystemMetrics(eq) || {};
 
             // Store the reading
             for (const [key, data] of Object.entries(metrics)) {
-                await snmpService.pollEquipment ? 
-                    db.run('INSERT INTO olt_monitor_readings (equipment_id, metric_type, metric_key, metric_value, unit) VALUES (?,?,?,?,?)',
-                        [eq.id, 'system', key, data.value, data.unit]) : null;
+                await db.run('INSERT INTO olt_monitor_readings (equipment_id, metric_type, metric_key, metric_value, unit) VALUES (?,?,?,?,?)',
+                    [eq.id, 'system', key, data.value, data.unit]);
             }
 
             // Update equipment status
             await db.run("UPDATE network_equipment SET status = 'active', updated_at = datetime('now') WHERE id = ? AND status != 'maintenance'", [eq.id]);
 
-            res.json({ success: true, metrics, equipment: { name: eq.name, ip: eq.ip_address, brand: eq.brand } });
+            res.json({
+                success: true,
+                message: `SNMPv2c connected: ${connection.systemDescription}${Object.keys(metrics).length ? '' : '. Device-specific system metrics are not available.'}`,
+                systemDescription: connection.systemDescription,
+                metrics,
+                equipment: { name: eq.name, ip: eq.ip_address, brand: eq.brand }
+            });
         } catch (e) {
             res.status(500).json({ success: false, message: e.message });
         }
@@ -13146,6 +13152,7 @@ WantedBy=multi-user.target`;
 
                 const metricsMap = {};
                 for (const r of latestReadings) {
+                    if (r.metric_value === 2147483647 || r.metric_value === -2147483648) continue;
                     metricsMap[r.metric_key] = { value: r.metric_value, unit: r.unit, recorded_at: r.recorded_at };
                 }
 

@@ -140,7 +140,35 @@ function getOidsForBrand(brand) {
  */
 function createSession(ip, community, port = 161) {
     if (!snmp) return null;
-    return snmp.createSession(ip, community, { port, timeout: 5000, retries: 2 });
+    const snmpPort = Number(port);
+    return snmp.createSession(String(ip).trim(), String(community || 'public').trim() || 'public', {
+        version: snmp.Version2c,
+        transport: 'udp4',
+        port: Number.isInteger(snmpPort) && snmpPort > 0 && snmpPort <= 65535 ? snmpPort : 161,
+        timeout: 5000,
+        retries: 2,
+    });
+}
+
+async function testConnection(equipment) {
+    if (!snmp || !equipment.ip_address) {
+        return { success: false, message: 'SNMP service unavailable or no IP address configured' };
+    }
+    const session = createSession(equipment.ip_address, equipment.snmp_community, equipment.snmp_port);
+    return new Promise((resolve) => {
+        const oid = '1.3.6.1.2.1.1.1.0';
+        const finish = (result) => { session.close(); resolve(result); };
+        try {
+            session.get([oid], (error, varbinds) => {
+                if (error) return finish({ success: false, message: error.message });
+                const description = (varbinds || []).find(vb => vb.oid === oid && !snmp.isVarbindError(vb));
+                if (!description) return finish({ success: false, message: 'No sysDescr returned by the device' });
+                finish({ success: true, systemDescription: String(description.value).trim() });
+            });
+        } catch (error) {
+            finish({ success: false, message: error.message });
+        }
+    });
 }
 
 /**
@@ -164,23 +192,30 @@ async function pollSystemMetrics(equipment) {
 
     return new Promise((resolve) => {
         const oidsToFetch = oidList.map(o => o.oid).filter(Boolean);
-        if (oidsToFetch.length === 0) { resolve(null); return; }
+        const finish = (result) => { session.close(); resolve(result); };
+        if (oidsToFetch.length === 0) { finish(null); return; }
 
-        session.get(oidsToFetch, (error, varbinds) => {
-            if (error) {
-                console.warn(`[SNMP] Error polling ${equipment.name}: ${error.message}`);
-                resolve(null);
-                return;
-            }
-            for (const vb of varbinds) {
-                if (snmp.isVarbindError(vb)) continue;
-                const match = oidList.find(o => o.oid === vb.oid);
-                if (match) {
-                    metrics[match.key] = { value: Number(vb.value), unit: match.unit };
+        try {
+            session.get(oidsToFetch, (error, varbinds) => {
+                if (error) {
+                    console.warn(`[SNMP] Error polling ${equipment.name}: ${error.message}`);
+                    finish(null);
+                    return;
                 }
-            }
-            resolve(metrics);
-        });
+                for (const vb of varbinds || []) {
+                    if (snmp.isVarbindError(vb)) continue;
+                    const match = oidList.find(o => o.oid === vb.oid);
+                    const value = Number(vb.value);
+                    if (match && Number.isFinite(value) && value !== 2147483647 && value !== -2147483648) {
+                        metrics[match.key] = { value, unit: match.unit };
+                    }
+                }
+                finish(metrics);
+            });
+        } catch (error) {
+            console.warn(`[SNMP] Error polling ${equipment.name}: ${error.message}`);
+            finish(null);
+        }
     });
 }
 
@@ -257,6 +292,7 @@ module.exports = {
     startPolling,
     pollEquipment,
     pollSystemMetrics,
+    testConnection,
     getOidsForBrand,
     getSupportedBrands: () => Object.keys(OIDS),
     isAvailable: () => !!snmp,
